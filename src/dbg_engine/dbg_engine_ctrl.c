@@ -3072,7 +3072,7 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
             {
               unwind.flags |= D_UnwindFlag_Stale;
             }
-            else if(data.size < dim_1u64(step.missed_read_vaddr_range))
+            else if(slice.any_byte_bad || data.size < dim_1u64(step.missed_read_vaddr_range))
             {
               unwind.flags |= D_UnwindFlag_Error;
             }
