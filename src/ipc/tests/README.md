@@ -18,7 +18,7 @@ and modified replies return no bytes. A 20 MiB request and 24 MiB reply cross
 the underlying 16 MiB queue budgets. Resource counts must return to exact equality; Windows
 uses the socket fixture's native-only Winsock warm-up before counting.
 
-## Construction contract
+## Command transport
 
 This is a local transport, not diagnostic dispatch. `IPC_Endpoint` holds an
 IPv4 loopback address, a 16-byte nonzero instance id and a 32-byte nonzero
@@ -30,9 +30,7 @@ already hold an identity/key. Most tests use fixed public fixture keys; the
 random-instance case exchanges messages with two fresh identities without
 printing their keys. It checks usable, distinct identities, not RNG quality.
 Entropy-source failure is not injected by this suite.
-The id travels on the wire; the key does not. Private endpoint publication/
-discovery is under construction below. Application/CLI integration and
-discovery rejection/concurrency qualification remain activation gates.
+The id travels on the wire; the key does not. Private endpoint publication and discovery are described below.
 This authenticates messages, not encrypted transport; it does not protect
 against a process that can read the secret.
 
@@ -70,7 +68,7 @@ immediate timeout for a transaction, not an asynchronous request handle.
 Payload authentication is incremental inside the send/receive loops; the
 receiver exposes nothing until the trailing tag is complete and valid.
 
-## Private discovery (under construction)
+## Private discovery
 
 `ipc_server_open_local` creates or validates a private directory, publishes a
 fresh endpoint for the current PID and removes its own registration on close.
@@ -104,6 +102,9 @@ same-user processes remain outside the private-file threat model. Filesystem
 ownership checks and MACs do not provide encryption. The initial public
 round-trip/lifecycle case is not full rejection or crash qualification.
 
-No graphical debugger, live target or authorization prompt runs in this suite.
-Existing snapshot/base64 schemas and command parsing remain unchanged because
-this construction slice is not yet connected to the application loop.
+Run the stream lifecycle tests with `bash src/ipc/tests/run_posix_streams.sh`
+or `src\ipc\tests\run_windows_streams.cmd` in an MSVC x64 environment.
+To test the built command-line sender against two separate fixture processes,
+run `python3 src/ipc/tests/native_client.py build/raddbg build/ipc_requests build`
+(use the corresponding executables on Windows). These tests need no GUI or
+debugger authorization.
