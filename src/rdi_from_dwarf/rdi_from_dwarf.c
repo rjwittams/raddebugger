@@ -3397,6 +3397,7 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
           RDIM_Rng1U64List ranges = {0};
           if(!prune_dead_output ||
              (tag.kind == DW_TagKind_SubProgram && !is_decl) ||
+             (make_inline_sites && tag.kind == DW_TagKind_InlinedSubroutine) ||
              (make_scopes && tag.kind == DW_TagKind_LexicalBlock && top_parent != 0 && top_parent->scope != 0))
           {
             Temp range_temp = temp_begin(temp.arena);
@@ -4309,9 +4310,16 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
             //- rjf: inline site
             case DW_TagKind_InlinedSubroutine:
             {
-              if(make_inline_sites)
+              if(make_inline_sites && ranges.count != 0)
               {
-                // TODO(rjf)
+                RDIM_Scope *scope = rdim_scope_chunk_list_push(arena, &dst_artifacts->scopes, chunk_count);
+                RDIM_InlineSite *site = rdim_inline_site_chunk_list_push(arena, &dst_artifacts->inline_sites, chunk_count);
+                site->name = name;
+                site->type = type;
+                scope->inline_site = site;
+                scope->voff_ranges = ranges;
+                dst_artifacts->scopes.scope_voff_count += 2*ranges.count;
+                new_scope_open = scope;
               }
             }break;
             
