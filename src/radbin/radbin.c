@@ -2037,6 +2037,7 @@ rb_thread_entry_point(void *p)
             log_infof("Mach-O specified; converting DWARF data to RDI\n");
 
             MACHO_Bin *dbg_bin = &dbg_file->macho;
+            dwarf_convert_params->guid            = macho_guid_from_uuid(dbg_bin->uuid);
             dwarf_convert_params->arch            = dbg_bin->arch;
             dwarf_convert_params->base_vaddr      = dbg_bin->base_vaddr;
             dwarf_convert_params->raw             = dw_raw_from_macho_bin(dbg_file->data, dbg_bin);

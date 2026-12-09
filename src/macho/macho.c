@@ -1,6 +1,17 @@
 // Copyright (c) Epic Games Tools
 // Licensed under the MIT license (https://opensource.org/license/mit/)
 
+internal Guid
+macho_guid_from_uuid(U8 uuid[16])
+{
+  Guid guid;
+  MemoryCopy(guid.v, uuid, sizeof(guid.v));
+  guid.data1 = from_be_u32(guid.data1);
+  guid.data2 = from_be_u16(guid.data2);
+  guid.data3 = from_be_u16(guid.data3);
+  return guid;
+}
+
 internal U16
 macho_read_u16(U8 *p)
 {
