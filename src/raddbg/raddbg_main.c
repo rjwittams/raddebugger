@@ -445,6 +445,12 @@
 #include "window_manager/window_manager_inc.h"
 #include "shell/shell_inc.h"
 #include "socket/socket_inc.h"
+#include "ipc/ipc_stream.h"
+#include "ipc/ipc.h"
+#if OS_WINDOWS
+# include <io.h>
+# include <fcntl.h>
+#endif
 #include "http/http_inc.h"
 #include "symbol_server/symbol_server_inc.h"
 #include "config/config_inc.h"
@@ -513,6 +519,8 @@
 #include "window_manager/window_manager_inc.c"
 #include "shell/shell_inc.c"
 #include "socket/socket_inc.c"
+#include "ipc/ipc_stream.c"
+#include "ipc/ipc.c"
 #include "http/http_inc.c"
 #include "symbol_server/symbol_server_inc.c"
 #include "config/config_inc.c"
@@ -579,19 +587,6 @@ typedef enum ExecMode
 ExecMode;
 
 ////////////////////////////////
-//~ rjf: IPC Packets
-
-#define IPC_PACKET_MAGIC 0x72726300
-#define IPC_PACKET_SIZE KB(1)
-
-typedef struct IPCPacketHeader IPCPacketHeader;
-struct IPCPacketHeader
-{
-  U32 magic;
-  B32 is_last;
-};
-
-////////////////////////////////
 //~ rjf: Ctrl -> Main Thread Wakeup Hook
 
 internal D_WAKEUP_FUNCTION_DEF(wakeup_hook_ctrl)
@@ -635,7 +630,8 @@ entry_point(CmdLine *cmd_line)
   U64 jit_pid = 0;
   U64 jit_code = 0;
   U64 jit_addr = 0;
-  U64 ipc_port = 7423;
+  String8 ipc_directory = cmd_line_string(cmd_line, s("ipc_dir"));
+  if(ipc_directory.size == 0) { ipc_directory = ipc_default_directory(scratch.arena); }
   {
     if(cmd_line_has_flag(cmd_line, s("ipc")))
     {
@@ -658,11 +654,10 @@ entry_point(CmdLine *cmd_line)
     try_u64_from_str8_c_rules(jit_pid_string, &jit_pid);
     try_u64_from_str8_c_rules(jit_code_string, &jit_code);
     try_u64_from_str8_c_rules(jit_addr_string, &jit_addr);
-    String8 ipc_port_string = cmd_line_string(cmd_line, s("ipc_port"));
-    U64 ipc_port_try = 0;
-    if(try_u64_from_str8_c_rules(ipc_port_string, &ipc_port_try))
+    if(cmd_line_has_flag(cmd_line, s("ipc_port")) || cmd_line_has_flag(cmd_line, s("ipc_addr")))
     {
-      ipc_port = ipc_port_try;
+      fprintf(stderr, "RAD IPC uses private PID discovery, not --ipc_port or --ipc_addr.\n");
+      abort_self(1);
     }
     jit_attach = (jit_addr != 0);
   }
@@ -731,90 +726,61 @@ entry_point(CmdLine *cmd_line)
         d_set_wakeup_hook(wakeup_hook_ctrl);
       }
       
-      //- rjf: set up IPC resources
-      SOCK_Session ipc_sock_session = sock_session_open((U16)ipc_port, wakeup_hook_ctrl, IPC_PACKET_SIZE);
-      Arena *ipc_packet_arena = arena_alloc();
-      String8List ipc_msg_pieces = {0};
+      // Publish only a fresh, authenticated local endpoint. Failure leaves IPC disabled.
+      IPC_Server *ipc_server = ipc_server_open_local(ipc_directory, wakeup_hook_ctrl);
+      if(ipc_server == 0) { log_user_error(s("Private IPC registration is unavailable; IPC is disabled.")); }
       
       //- rjf: main application loop
       {
         for(B32 quit = 0; !quit;)
         {
-          //- rjf: receive next IPC packet
           B32 ipc_command_frame = 0;
-          SOCK_Endpoint ipc_endpoint = {0};
+          IPC_Message ipc_message = {0};
           {
             Temp scratch = scratch_begin(0, 0);
-            U8 *packet_buffer = push_array(scratch.arena, U8, IPC_PACKET_SIZE);
-            if(sock_recv(ipc_sock_session, &ipc_endpoint, 0, packet_buffer, 0))
+            if(ipc_server_receive(scratch.arena, ipc_server, &ipc_message, 0))
             {
-              String8 packet = str8(packet_buffer, IPC_PACKET_SIZE);
-              IPCPacketHeader header = {0};
-              str8_deserial_read_struct(packet, 0, &header);
-              String8 msg_piece = str8_skip(packet, sizeof(header));
-              msg_piece = str8_cstring_capped(msg_piece.str, msg_piece.str + msg_piece.size);
-              str8_list_push(ipc_packet_arena, &ipc_msg_pieces, str8_copy(ipc_packet_arena, msg_piece));
-              if(header.is_last)
+              String8 msg = ipc_message.data;
+              String8List cmd_parts_of_msg = str8_split(scratch.arena, msg, (U8 *)";", 1, 0);
+              RD_WindowState *dst_ws = rd_state->first_window_state;
+              for(RD_WindowState *ws = dst_ws; ws != &rd_nil_window_state; ws = ws->order_next)
               {
-                ipc_command_frame = 1;
-              }
-            }
-            scratch_end(scratch);
-          }
-          
-          //- rjf: if this is an ipc command frame, we're done receiving a chain of packets.
-          // join & send down as a command
-          if(ipc_command_frame)
-          {
-            Temp scratch = scratch_begin(0, 0);
-            String8 msg = str8_list_join(scratch.arena, &ipc_msg_pieces, 0);
-            MemoryZeroStruct(&ipc_msg_pieces);
-            arena_clear(ipc_packet_arena);
-            
-            // rjf: split command by ;s
-            String8List cmd_parts_of_msg = str8_split(scratch.arena, msg, (U8 *)";", 1, 0);
-            
-            // rjf: pick target window
-            RD_WindowState *dst_ws = rd_state->first_window_state;
-            for(RD_WindowState *ws = dst_ws; ws != &rd_nil_window_state; ws = ws->order_next)
-            {
-              if(wm_window_is_focused(ws->os))
-              {
-                dst_ws = ws;
-                break;
-              }
-            }
-            
-            // rjf: got a window -> send command
-            if(dst_ws != &rd_nil_window_state)
-            {
-              dst_ws->window_temporarily_focused_ipc = 1;
-              RD_RegsScope()
-              {
-                if(dst_ws->cfg_id != rd_regs()->window)
+                if(wm_window_is_focused(ws->os))
                 {
-                  Temp scratch = scratch_begin(0, 0);
-                  CFG_PanelTree panel_tree = cfg_panel_tree_from_cfg(scratch.arena, cfg_node_from_id(dst_ws->cfg_id));
-                  rd_regs()->window = dst_ws->cfg_id;
-                  rd_regs()->panel  = panel_tree.focused->cfg->id;
-                  rd_regs()->tab    = panel_tree.focused->selected_tab->id;
-                  rd_regs()->view   = panel_tree.focused->selected_tab->id;
-                  scratch_end(scratch);
+                  dst_ws = ws;
+                  break;
                 }
-                for EachNode(n, String8Node, cmd_parts_of_msg.first)
+              }
+              if(dst_ws != &rd_nil_window_state)
+              {
+                dst_ws->window_temporarily_focused_ipc = 1;
+                RD_RegsScope()
                 {
-                  String8 cmd_string = str8_skip_chop_whitespace(n->string);
-                  if(cmd_string.size != 0)
+                  if(dst_ws->cfg_id != rd_regs()->window)
                   {
-                    rd_cmd(RD_CmdKind_RunExternalDriverTextCommand, .string = cmd_string);
+                    Temp scratch = scratch_begin(0, 0);
+                    CFG_PanelTree panel_tree = cfg_panel_tree_from_cfg(scratch.arena, cfg_node_from_id(dst_ws->cfg_id));
+                    rd_regs()->window = dst_ws->cfg_id;
+                    rd_regs()->panel  = panel_tree.focused->cfg->id;
+                    rd_regs()->tab    = panel_tree.focused->selected_tab->id;
+                    rd_regs()->view   = panel_tree.focused->selected_tab->id;
+                    scratch_end(scratch);
                   }
+                  for EachNode(n, String8Node, cmd_parts_of_msg.first)
+                  {
+                    String8 cmd_string = str8_skip_chop_whitespace(n->string);
+                    if(cmd_string.size != 0)
+                    {
+                      rd_cmd(RD_CmdKind_RunExternalDriverTextCommand, .string = cmd_string);
+                    }
+                  }
+                  rd_request_frame();
+                  ipc_command_frame = 1;
+                  rd_state->ipc_sock_endpoint = ipc_message.peer.endpoint;
                 }
-                rd_request_frame();
-                ipc_command_frame = 1;
-                rd_state->ipc_sock_endpoint = ipc_endpoint;
               }
             }
-            
+            ipc_message.data = str8_zero();
             scratch_end(scratch);
           }
           
@@ -845,32 +811,19 @@ entry_point(CmdLine *cmd_line)
           //- rjf: gather command outputs & send them back back to sender
           if(ipc_command_frame)
           {
-            Temp scratch = scratch_begin(0, 0);
-            String8 cmd_outputs = str8_list_join(scratch.arena, &rd_state->cmd_outputs, 0);
-            U64 header_size = sizeof(IPCPacketHeader);
-            U64 payload_size_per_packet = (IPC_PACKET_SIZE - header_size);
-            U64 packet_count = (cmd_outputs.size + payload_size_per_packet-1) / payload_size_per_packet;
-            packet_count = Max(1, packet_count);
-            for EachIndex(packet_idx, packet_count)
+            Temp reply_scratch = scratch_begin(0, 0);
+            StringJoin join = {s(""), s("\0"), s("")};
+            String8 msg = str8_list_join(reply_scratch.arena, &rd_state->cmd_outputs, &join);
+            if(msg.size == 0)
             {
-              Temp scratch2 = scratch_begin(&scratch.arena, 1);
-              IPCPacketHeader header = {IPC_PACKET_MAGIC, (packet_idx+1 == packet_count)};
-              String8 payload = str8_substr(cmd_outputs, r1u64(packet_idx*payload_size_per_packet, (packet_idx+1)*payload_size_per_packet));
-              U64 padding_byte_count = payload_size_per_packet - payload.size;
-              U8 *padding_bytes = push_array(scratch2.arena, U8, padding_byte_count);
-              String8 padding = str8(padding_bytes, padding_byte_count);
-              String8List packet_parts = {0};
-              str8_list_push(scratch2.arena, &packet_parts, str8_struct(&header));
-              str8_list_push(scratch2.arena, &packet_parts, payload);
-              str8_list_push(scratch2.arena, &packet_parts, padding);
-              String8 packet = str8_list_join(scratch2.arena, &packet_parts, 0);
-              sock_send(ipc_sock_session, ipc_endpoint, SOCK_Protocol_TCP, packet, max_U64);
-              scratch_end(scratch2);
+              msg = s("done");
             }
-            scratch_end(scratch);
+            ipc_server_reply(ipc_server, ipc_message, msg, now_time_us()+5000000);
+            scratch_end(reply_scratch);
           }
         }
       }
+      ipc_server_close(ipc_server);
       
     }break;
     
@@ -879,133 +832,83 @@ entry_point(CmdLine *cmd_line)
     {
       Temp scratch = scratch_begin(0, 0);
       
-      //- rjf: create socket session
-      SOCK_Session ipc_sock_session = sock_session_open(0, 0, IPC_PACKET_SIZE);
-      GuardedRing *ipc_send_completion_ring = guarded_ring_alloc(scratch.arena, KB(4));
-      
-      //- rjf: form target raddbg endpoint address
-      SOCK_Endpoint endpoint = {0};
+      U64 pid = 0;
+      if(!try_u64_from_str8_c_rules(cmd_line_string(cmd_line, s("pid")), &pid) || pid == 0 || pid > max_U32)
       {
-        endpoint.address_u8[0] = 127;
-        endpoint.address_u8[3] = 1;
-        endpoint.port = (U16)ipc_port;
-        String8 explicit_ipc_addr_arg = cmd_line_string(cmd_line, s("ipc_addr"));
-        if(explicit_ipc_addr_arg.size != 0)
-        {
-          endpoint = sock_endpoint_from_string(explicit_ipc_addr_arg);
-        }
+        fprintf(stderr, "RAD --ipc requires an explicit nonzero --pid.\n");
+        abort_self(1);
       }
-      
-      //- rjf: command line inputs -> text describing commands
-      String8 text = {0};
+      B32 binary = cmd_line_has_flag(cmd_line, s("ipc_stdin"));
+#if OS_WINDOWS
+      if(_setmode(_fileno(stdout), _O_BINARY) == -1 || (binary && _setmode(_fileno(stdin), _O_BINARY) == -1))
       {
-        String8List text_parts = {0};
-        for EachIndex(idx, cmd_line->argc-1)
+        fprintf(stderr, "RAD IPC could not open binary standard streams.\n");
+        abort_self(1);
+      }
+#endif
+      String8 msg = {0};
+      if(binary)
+      {
+        if(cmd_line->inputs.node_count != 0)
         {
-          String8 arg = str8_cstring(cmd_line->argv[idx+1]);
-          if(!str8_match(arg, s("--ipc"), 0) && !str8_match(arg, s("-ipc"), 0))
+          fprintf(stderr, "RAD --ipc_stdin does not also accept command arguments.\n");
+          abort_self(1);
+        }
+        String8List parts = {0};
+        U8 buffer[KB(64)];
+        for(;;)
+        {
+          U64 size = fread(buffer, 1, sizeof(buffer), stdin);
+          if(size == 0) { break; }
+          if(size > MB(64)-parts.total_size)
           {
-            str8_list_push(scratch.arena, &text_parts, arg);
+            fprintf(stderr, "RAD IPC input exceeds 64 MiB.\n");
+            abort_self(1);
           }
+          str8_list_push(scratch.arena, &parts, str8_copy(scratch.arena, str8(buffer, size)));
         }
-        StringJoin join = {.sep = s(" ")};
-        text = str8_list_join(scratch.arena, &text_parts, &join);
+        if(ferror(stdin)) { fprintf(stderr, "RAD IPC could not read stdin.\n"); abort_self(1); }
+        msg = str8_list_join(scratch.arena, &parts, 0);
       }
-      
-      //- rjf: text -> packets
-      String8List packets = {0};
+      else
       {
-        U64 header_size = sizeof(IPCPacketHeader);
-        U64 payload_size_per_packet = IPC_PACKET_SIZE - header_size;
-        U64 packet_count = (text.size + payload_size_per_packet - 1) / payload_size_per_packet;
-        for EachIndex(packet_idx, packet_count)
-        {
-          Temp scratch2 = scratch_begin(&scratch.arena, 1);
-          String8List packet_parts = {0};
-          IPCPacketHeader header = {IPC_PACKET_MAGIC, (packet_idx+1 == packet_count)};
-          {
-            String8 payload = str8_substr(text, r1u64(packet_idx*payload_size_per_packet, (packet_idx+1)*payload_size_per_packet));
-            U64 padding_byte_count = payload_size_per_packet - payload.size;
-            U8 *padding_bytes = push_array(scratch2.arena, U8, padding_byte_count);
-            String8 padding = str8(padding_bytes, padding_byte_count);
-            str8_list_push(scratch2.arena, &packet_parts, str8_struct(&header));
-            str8_list_push(scratch2.arena, &packet_parts, payload);
-            str8_list_push(scratch2.arena, &packet_parts, padding);
-          }
-          String8 packet = str8_list_join(scratch.arena, &packet_parts, 0);
-          str8_list_push(scratch.arena, &packets, packet);
-          scratch_end(scratch2);
-        }
+        if(cmd_line->inputs.node_count == 0) { fprintf(stderr, "RAD --ipc requires a command or --ipc_stdin.\n"); abort_self(1); }
+        //- rjf: form message from command line inputs
+        StringJoin join = {s(""), s(" "), s("")};
+        msg = str8_list_join(scratch.arena, &cmd_line->inputs, &join);
       }
-      
       //- rjf: send to server, get outputs
-      String8List outputs = {0};
+      IPC_Response response = ipc_request_local(scratch.arena, ipc_directory, (U32)pid, msg, now_time_us()+10000000);
+      if(response.status != IPC_Status_Success)
       {
-        // rjf: send packets
+        char *reason = "unknown error";
+        switch(response.status)
         {
-          for EachNode(n, String8Node, packets.first)
-          {
-            sock_send(ipc_sock_session, endpoint, SOCK_Protocol_TCP, n->string, max_U64, .id = 1, .out_ring = ipc_send_completion_ring);
-          }
+          default: {}break;
+          case IPC_Status_Unavailable:  reason = "endpoint or native entropy unavailable"; break;
+          case IPC_Status_Timeout:      reason = "deadline expired"; break;
+          case IPC_Status_Disconnected:reason = "peer disconnected"; break;
+          case IPC_Status_InvalidReply:reason = "invalid or unauthenticated reply"; break;
+          case IPC_Status_TooLarge:     reason = "payload too large"; break;
         }
-        
-        // rjf: get send completions
-        B32 good_send = 1;
-        for EachNode(n, String8Node, packets.first)
-        {
-          SOCK_SendCompletion send_completion = {0};
-          sock_wait_for_send_completion(ipc_send_completion_ring, &send_completion, max_U64);
-          good_send = (good_send && send_completion.good);
-        }
-        
-        // rjf: bad send -> report
-        if(!good_send)
-        {
-          String8 endpoint_string = sock_string_from_endpoint(scratch.arena, endpoint);
-          fprintf(stderr, "ERROR: couldn't successfully connect to %.*s\n", str8_varg(endpoint_string));
-        }
-        
-        // rjf: if we sent successfully -> receive outputs
-        if(good_send)
-        {
-          String8List responses = {0};
-          for(B32 done = 0; !done;)
-          {
-            U8 *packet_buffer = push_array(scratch.arena, U8, IPC_PACKET_SIZE);
-            if(!sock_recv(ipc_sock_session, 0, 0, packet_buffer, now_time_us()+10000000))
-            {
-              fprintf(stderr, "ERROR: didn't receive outputs in time\n");
-              done = 1;
-            }
-            else
-            {
-              String8 packet = str8(packet_buffer, IPC_PACKET_SIZE);
-              IPCPacketHeader header = {0};
-              str8_deserial_read_struct(packet, 0, &header);
-              String8 payload = str8_skip(packet, sizeof(header));
-              str8_list_push(scratch.arena, &responses, payload);
-              if(header.is_last)
-              {
-                done = 1;
-              }
-            }
-          }
-          String8 response = str8_list_join(scratch.arena, &responses, 0);
-          U8 split_char = 0;
-          outputs = str8_split(scratch.arena, response, &split_char, 1, 0);
-        }
+        fprintf(stderr, "RAD IPC failed: %s.\n", reason);
+        abort_self(1);
       }
-      
       //- rjf: write outputs to stdout
-      if(outputs.node_count == 0)
+      if(binary)
       {
-        fprintf(stdout, "(response received, no output)\n");
+        if(response.data.size != 0 && fwrite(response.data.str, 1, response.data.size, stdout) != response.data.size) { abort_self(1); }
       }
-      for(String8Node *n = outputs.first; n != 0; n = n->next)
+      else
       {
-        fwrite(n->string.str, 1, n->string.size, stdout);
+        U8 split_char = 0;
+        String8List outputs = str8_split(scratch.arena, response.data, &split_char, 1, 0);
+        for(String8Node *n = outputs.first; n != 0; n = n->next)
+        {
+          if(fwrite(n->string.str, 1, n->string.size, stdout) != n->string.size) { abort_self(1); }
+        }
       }
-      fflush(stdout);
+      if(fflush(stdout) != 0) { abort_self(1); }
       
       scratch_end(scratch);
     }break;
@@ -1033,8 +936,12 @@ entry_point(CmdLine *cmd_line)
                    "This will run all active targets after the debugger initially starts.\n\n"
                    "--quit_after_success (or -q)\n"
                    "This will close the debugger automatically after all processes exit, if they all exited successfully (with code 0), and ran with no interruptions.\n\n"
-                   "--ipc <command>\n"
-                   "This will launch the debugger in the non-graphical IPC mode, which is used to communicate with another running instance of the debugger. The debugger instance will launch, send the specified command, then immediately terminate. This may be used by editors or other programs to control the debugger.\n\n"
+                   "--ipc --pid:<pid> <command>\n"
+                   "Send a command to an exact running debugger process using private local discovery. Use -- before command arguments that begin with a dash.\n\n"
+                   "--ipc_stdin\n"
+                   "With --ipc, send stdin bytes as one payload and write the complete reply bytes to stdout. Do not also supply command arguments.\n\n"
+                   "--ipc_dir:<path>\n"
+                   "Override the private endpoint directory for both the running debugger and sender. Unsafe existing directories are rejected, not repaired.\n\n"
                    "--gen_crash_dump\n"
                    "Generate mini dump on crash.\n\n"
                    "--logs:<path>\n"
