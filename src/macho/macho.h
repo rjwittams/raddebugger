@@ -146,6 +146,7 @@ typedef struct MACHO_SymbolArray
   MACHO_Symbol *v;
 } MACHO_SymbolArray;
 
+internal Guid macho_guid_from_uuid(U8 uuid[16]);
 internal B32 macho_is_magic(U32 magic);
 internal Arch arch_from_macho_cpu_type(U32 cpu_type);
 internal MACHO_Slice macho_slice_from_data(Arena *arena, String8 data, Arch arch_hint);
